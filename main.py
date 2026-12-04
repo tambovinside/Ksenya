@@ -92,9 +92,9 @@ PORT = _env_int("PORT", 10000, minimum=1, maximum=65535)
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
 WEBHOOK_PATH = "webhook"
 
-# Обращения к Ксении
+# Обращения к ИИ по имени Астра или по слову «ИИ».
 _AI_WORD = re.compile(
-    r"(?i)^(ксюш(?:а|и)?|кеся|ксения|ксюха|ксю)(\s|$)"
+    r"(?i)^(астра|ии)(\s|$)"
 )
 
 
@@ -422,8 +422,8 @@ async def cmd_ai(
 
     if not prompt:
         await msg.reply_text(
-            "Формат: <code>Ксю Привет</code> или "
-            "<code>Ксения Как дела?</code>.\n"
+            "Формат: <code>Астра Привет</code> или "
+            "<code>ИИ Как дела?</code>.\n"
             "1 слово в запросе = 1 токен. "
             "Токены можно купить в «Магазине».",
             parse_mode=ParseMode.HTML,
@@ -481,7 +481,7 @@ async def cmd_admin_stats(
         "• +Суд ССС / +Суд\n"
         "• дроч / Аура / Топ аура\n"
         "• Казино монетка/кубик/слоты\n"
-        "• Ксюша / Ксения / Ксю <запрос>\n"
+        "• Астра / ИИ <запрос>\n"
         "• Правила / Магазин\n"
         "• -смс\n"
         "• /Defloult220099\n"
@@ -1169,7 +1169,7 @@ def build_app() -> Application:
         actions.cmd_handshake,
     ))
 
-    # ИИ Ксения — только обращения к Ксюше.
+    # ИИ Астра — обращения по словам «Астра» или «ИИ».
     # Ответ числом на запрос количества монет в магазине.
     app.add_handler(MessageHandler(
         _CoinAmountReplyFilter(),
