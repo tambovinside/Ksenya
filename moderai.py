@@ -47,12 +47,12 @@ VIOLATION_THRESHOLD = int(os.getenv("VIOLATION_THRESHOLD", "3") or 3)
 MIN_TOXIC_SCORE = 0.85
 
 _media_env = os.getenv("MEDIA_THRESHOLD")
-MIN_MEDIA_SCORE = float(_media_env or "0.88")
+MIN_MEDIA_SCORE = float(_media_env or "0.94")
 
 _media_nsfl_env = os.getenv("MEDIA_NSFL_THRESHOLD")
 MIN_MEDIA_NSFL_SCORE = float(_media_nsfl_env or "0.82")
 
-MEDIA_CONFIRM_SCORE = 0.85
+MEDIA_CONFIRM_SCORE = 0.95
 
 WINDOW_SECONDS = 30 * 60
 MUTE_SECONDS = 24 * 60 * 60
@@ -88,6 +88,7 @@ _SAFE_CONTEXT_PATTERNS = [
     r"\b(плавание|плаванье|swim|swimming|аквапарк|waterpark)\b",
     r"\b(нижнее\s+бельё|белье|трусы|трусики|bra|underwear|lingerie)\b",
     r"\b(манекен|манекенщиц|модель|подиум|fashion|мода|показ)\b",
+    r"\b(колено|колени|коленку|коленке|коленом|нога|ноги|ногу|ноге|рука|руки|руку|руке|локоть|локти|ступня|ступни|стопа|стопы|анатомия|медицинский|медицинская|осмотр)\b",
 ]
 _SAFE_CONTEXT_REGEX = [re.compile(p, re.IGNORECASE) for p in _SAFE_CONTEXT_PATTERNS]
 
