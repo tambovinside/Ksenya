@@ -1,3 +1,4 @@
+
 """Розыгрыши с проверкой подписки и реферальными билетами."""
 
 import os
@@ -11,6 +12,7 @@ from telegram.constants import ChatType
 from telegram.ext import (
     CommandHandler,
     MessageHandler,
+    CallbackQueryHandler,
     ConversationHandler,
     ContextTypes,
     filters,
@@ -18,61 +20,71 @@ from telegram.ext import (
 
 import db
 
+
 log = logging.getLogger(__name__)
+
 MOSCOW = ZoneInfo("Europe/Moscow")
 
 CHANNEL_ID = int(os.getenv("GIVEAWAY_CHANNEL_ID", "0") or 0)
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or 0)
 GROUP_ID = int(os.getenv("CHAT_ID", "0") or 0)
 
-# Username бота без @
+# Username бота без символа @.
 BOT_USERNAME = os.getenv("BOT_USERNAME", "Tambov_aiBot").strip().lstrip("@")
 
 POST, BUTTON, WINNERS, MODE, TARGET = range(5)
 
 
 async def init_db():
-    await db._exec_required("""CREATE TABLE IF NOT EXISTS giveaways (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        channel_message_id INTEGER,
-        channel_id INTEGER NOT NULL,
-        post_text TEXT NOT NULL,
-        media_type TEXT,
-        media_file_id TEXT,
-        button_text TEXT NOT NULL,
-        winners_count INTEGER NOT NULL,
-        end_type TEXT NOT NULL,
-        end_value INTEGER NOT NULL,
-        end_ts INTEGER,
-        status TEXT NOT NULL DEFAULT 'active',
-        created_by INTEGER NOT NULL,
-        created_at INTEGER NOT NULL
-    )""")
+    await db._exec_required("""
+        CREATE TABLE IF NOT EXISTS giveaways (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel_message_id INTEGER,
+            channel_id INTEGER NOT NULL,
+            post_text TEXT NOT NULL,
+            media_type TEXT,
+            media_file_id TEXT,
+            button_text TEXT NOT NULL,
+            winners_count INTEGER NOT NULL,
+            end_type TEXT NOT NULL,
+            end_value INTEGER NOT NULL,
+            end_ts INTEGER,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_by INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        )
+    """)
 
-    await db._exec_required("""CREATE TABLE IF NOT EXISTS giveaway_entries (
-        giveaway_id INTEGER NOT NULL,
-        user_id INTEGER NOT NULL,
-        username TEXT,
-        full_name TEXT,
-        joined_at INTEGER NOT NULL,
-        PRIMARY KEY (giveaway_id, user_id)
-    )""")
+    await db._exec_required("""
+        CREATE TABLE IF NOT EXISTS giveaway_entries (
+            giveaway_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            username TEXT,
+            full_name TEXT,
+            joined_at INTEGER NOT NULL,
+            PRIMARY KEY (giveaway_id, user_id)
+        )
+    """)
 
-    await db._exec_required("""CREATE TABLE IF NOT EXISTS giveaway_referrals (
-        giveaway_id INTEGER NOT NULL,
-        referrer_id INTEGER NOT NULL,
-        invited_id INTEGER NOT NULL,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY (giveaway_id, invited_id)
-    )""")
+    await db._exec_required("""
+        CREATE TABLE IF NOT EXISTS giveaway_referrals (
+            giveaway_id INTEGER NOT NULL,
+            referrer_id INTEGER NOT NULL,
+            invited_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (giveaway_id, invited_id)
+        )
+    """)
 
-    await db._exec_required("""CREATE TABLE IF NOT EXISTS giveaway_pending_refs (
-        giveaway_id INTEGER NOT NULL,
-        invited_id INTEGER NOT NULL,
-        referrer_id INTEGER NOT NULL,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY (giveaway_id, invited_id)
-    )""")
+    await db._exec_required("""
+        CREATE TABLE IF NOT EXISTS giveaway_pending_refs (
+            giveaway_id INTEGER NOT NULL,
+            invited_id INTEGER NOT NULL,
+            referrer_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (giveaway_id, invited_id)
+        )
+    """)
 
 
 async def _rows(sql, params=None):
@@ -91,7 +103,6 @@ async def _one(sql, params=None):
 
 async def _member(bot, chat_id, user_id):
     if not chat_id:
-        log.error("Giveaway chat ID is not configured")
         return False
 
     try:
@@ -115,10 +126,10 @@ async def _member(bot, chat_id, user_id):
 
 
 async def _subscribed(bot, user_id):
-    if not await _member(bot, GROUP_ID, user_id):
-        return False
+    group_member = await _member(bot, GROUP_ID, user_id)
+    channel_member = await _member(bot, CHANNEL_ID, user_id)
 
-    return await _member(bot, CHANNEL_ID, user_id)
+    return group_member and channel_member
 
 
 async def _count(gid):
@@ -144,7 +155,7 @@ async def _tickets(gid, uid):
 
 
 async def _keyboard(gid, button_text, count, uid=None):
-    return InlineKeyboardMarkup([
+    rows = [
         [
             InlineKeyboardButton(
                 f"{button_text} ({count})",
@@ -157,25 +168,62 @@ async def _keyboard(gid, button_text, count, uid=None):
                 callback_data=f"gw:ref:{gid}",
             )
         ],
-    ])
+    ]
+
+    return InlineKeyboardMarkup(rows)
 
 
-async def cmd_giveaway(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    chat = update.effective_chat
+async def _get_bot_username(bot):
+    """
+    Проверяет, что BOT_USERNAME совпадает с username бота,
+    которому принадлежит установленный BOT_TOKEN.
+    """
 
+    if not BOT_USERNAME:
+        raise RuntimeError(
+            "Не задана переменная окружения BOT_USERNAME"
+        )
+
+    bot_info = await bot.get_me()
+    actual_username = (bot_info.username or "").strip().lstrip("@")
+
+    log.info(
+        "Configured bot username: @%s; actual bot username: @%s",
+        BOT_USERNAME,
+        actual_username,
+    )
+
+    if not actual_username:
+        raise RuntimeError(
+            "Telegram не вернул username бота"
+        )
+
+    if actual_username.casefold() != BOT_USERNAME.casefold():
+        raise RuntimeError(
+            f"BOT_USERNAME указывает на @{BOT_USERNAME}, "
+            f"но установленный BOT_TOKEN принадлежит "
+            f"@{actual_username}. Проверь BOT_TOKEN в Render."
+        )
+
+    return BOT_USERNAME
+
+
+async def cmd_giveaway(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
     if (
-        not user
-        or not chat
-        or user.id != ADMIN_ID
-        or chat.type != ChatType.PRIVATE
+        not update.effective_user
+        or update.effective_user.id != ADMIN_ID
+        or not update.effective_chat
+        or update.effective_chat.type != ChatType.PRIVATE
     ):
         return ConversationHandler.END
 
     if not CHANNEL_ID or not GROUP_ID:
         await update.effective_message.reply_text(
-            "Сначала задай в Render переменные "
-            "GIVEAWAY_CHANNEL_ID и CHAT_ID."
+            "Сначала задай в Render переменную "
+            "GIVEAWAY_CHANNEL_ID. CHAT_ID должен содержать ID группы."
         )
         return ConversationHandler.END
 
@@ -218,7 +266,8 @@ async def get_post(update, context):
         return POST
 
     await message.reply_text(
-        "Теперь отправь текст кнопки участия (например: Участвовать)."
+        "Теперь отправь текст кнопки участия "
+        "(например: Участвовать)."
     )
 
     return BUTTON
@@ -349,7 +398,7 @@ async def get_target(update, context):
                 created_by,
                 created_at
             )
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 CHANNEL_ID,
@@ -368,19 +417,21 @@ async def get_target(update, context):
         )
 
         if getattr(result, "error", False):
-            raise RuntimeError("Could not insert giveaway")
+            raise RuntimeError("Giveaway insert failed")
 
         row = await _one(
             """
-            SELECT id FROM giveaways
+            SELECT id
+            FROM giveaways
             WHERE created_by=?
-            ORDER BY id DESC LIMIT 1
+            ORDER BY id DESC
+            LIMIT 1
             """,
             [update.effective_user.id],
         )
 
         if not row:
-            raise RuntimeError("Giveaway ID was not found")
+            raise RuntimeError("Could not retrieve giveaway ID")
 
         gid = int(row[0])
 
@@ -392,33 +443,29 @@ async def get_target(update, context):
 
         if draft.get("media_type") == "photo":
             sent = await context.bot.send_photo(
-                chat_id=CHANNEL_ID,
-                photo=draft["media_file_id"],
+                CHANNEL_ID,
+                draft["media_file_id"],
                 caption=draft["text"],
                 reply_markup=markup,
             )
 
         elif draft.get("media_type") == "video":
             sent = await context.bot.send_video(
-                chat_id=CHANNEL_ID,
-                video=draft["media_file_id"],
+                CHANNEL_ID,
+                draft["media_file_id"],
                 caption=draft["text"],
                 reply_markup=markup,
             )
 
         else:
             sent = await context.bot.send_message(
-                chat_id=CHANNEL_ID,
-                text=draft["text"],
+                CHANNEL_ID,
+                draft["text"],
                 reply_markup=markup,
             )
 
         await db._exec(
-            """
-            UPDATE giveaways
-            SET channel_message_id=?
-            WHERE id=?
-            """,
+            "UPDATE giveaways SET channel_message_id=? WHERE id=?",
             [sent.message_id, gid],
         )
 
@@ -427,7 +474,7 @@ async def get_target(update, context):
         )
 
     except Exception:
-        log.exception("Giveaway publish failed")
+        log.exception("Giveaway publishing failed")
 
         await update.effective_message.reply_text(
             "Не удалось опубликовать розыгрыш. "
@@ -452,23 +499,17 @@ async def cancel(update, context):
 def conversation_handler():
     return ConversationHandler(
         entry_points=[
-            CommandHandler("giveaway", cmd_giveaway)
+            CommandHandler("giveaway", cmd_giveaway),
         ],
-
         states={
             POST: [
                 MessageHandler(
                     filters.ChatType.PRIVATE
-                    & (
-                        filters.TEXT
-                        | filters.PHOTO
-                        | filters.VIDEO
-                    )
+                    & (filters.TEXT | filters.PHOTO | filters.VIDEO)
                     & ~filters.COMMAND,
                     get_post,
                 )
             ],
-
             BUTTON: [
                 MessageHandler(
                     filters.ChatType.PRIVATE
@@ -477,7 +518,6 @@ def conversation_handler():
                     get_button,
                 )
             ],
-
             WINNERS: [
                 MessageHandler(
                     filters.ChatType.PRIVATE
@@ -486,7 +526,6 @@ def conversation_handler():
                     get_winners,
                 )
             ],
-
             MODE: [
                 MessageHandler(
                     filters.ChatType.PRIVATE
@@ -495,7 +534,6 @@ def conversation_handler():
                     get_mode,
                 )
             ],
-
             TARGET: [
                 MessageHandler(
                     filters.ChatType.PRIVATE
@@ -505,26 +543,12 @@ def conversation_handler():
                 )
             ],
         },
-
         fallbacks=[
-            CommandHandler("cancel", cancel)
+            CommandHandler("cancel", cancel),
         ],
-
         allow_reentry=True,
         name="giveaway_creation",
         persistent=False,
-    )
-
-
-async def _referral_link(gid, user_id):
-    username = BOT_USERNAME
-
-    if not username:
-        raise ValueError("BOT_USERNAME is empty")
-
-    return (
-        f"https://t.me/{username}"
-        f"?start=gw_{gid}_{user_id}"
     )
 
 
@@ -535,10 +559,9 @@ async def start_payload(update, context):
         return False
 
     try:
-        _, gid_text, ref_text = args[0].split("_", 2)
-
-        gid = int(gid_text)
-        referrer_id = int(ref_text)
+        _, gid_string, ref_string = args[0].split("_", 2)
+        gid = int(gid_string)
+        referrer_id = int(ref_string)
 
     except (TypeError, ValueError):
         await update.effective_message.reply_text(
@@ -554,7 +577,8 @@ async def start_payload(update, context):
 
     row = await _one(
         """
-        SELECT id FROM giveaways
+        SELECT id
+        FROM giveaways
         WHERE id=? AND status='active'
         """,
         [gid],
@@ -566,8 +590,24 @@ async def start_payload(update, context):
         )
         return True
 
+    # Если пользователь открыл собственную ссылку,
+    # показываем ему эту ссылку повторно.
     if user.id == referrer_id:
-        link = await _referral_link(gid, user.id)
+        try:
+            username = await _get_bot_username(context.bot)
+        except Exception:
+            log.exception("Bot username configuration error")
+
+            await message.reply_text(
+                "Не удалось определить правильного бота. "
+                "Администратору нужно проверить BOT_TOKEN и BOT_USERNAME."
+            )
+            return True
+
+        link = (
+            f"https://t.me/{username}"
+            f"?start=gw_{gid}_{user.id}"
+        )
 
         await message.reply_text(
             "Вот твоя персональная ссылка для приглашений:\n"
@@ -579,11 +619,19 @@ async def start_payload(update, context):
 
         return True
 
+    # Не разрешаем приглашать самого себя.
+    if user.id == referrer_id:
+        await message.reply_text(
+            "Нельзя пригласить самого себя."
+        )
+        return True
+
+    # Сохраняем приглашение до проверки подписки.
     await db._exec(
         """
         INSERT OR IGNORE INTO giveaway_pending_refs
         (giveaway_id, invited_id, referrer_id, created_at)
-        VALUES (?,?,?,?)
+        VALUES (?, ?, ?, ?)
         """,
         [
             gid,
@@ -596,7 +644,6 @@ async def start_payload(update, context):
     await message.reply_text(
         "Ты перешёл по приглашению. Вступи в группу и канал розыгрыша, "
         "затем нажми «Проверить приглашение».",
-
         reply_markup=InlineKeyboardMarkup([
             [
                 InlineKeyboardButton(
@@ -610,54 +657,44 @@ async def start_payload(update, context):
     return True
 
 
-async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def callback(update, context):
     query = update.callback_query
 
     if not query or not query.data:
         return
 
     try:
-        prefix, action, gid_text = query.data.split(":", 2)
+        parts = query.data.split(":")
 
-        if prefix != "gw":
+        if len(parts) != 3 or parts[0] != "gw":
             await query.answer()
             return
 
-        gid = int(gid_text)
+        action = parts[1]
+        gid = int(parts[2])
+        uid = query.from_user.id
 
-    except (TypeError, ValueError):
+    except (ValueError, IndexError):
         await query.answer(
-            "Некорректная кнопка.",
+            "Некорректная команда.",
             show_alert=True,
         )
         return
 
-    uid = query.from_user.id
-
-    try:
-        row = await _one(
-            """
-            SELECT
-                id,
-                channel_id,
-                channel_message_id,
-                button_text,
-                status,
-                winners_count
-            FROM giveaways
-            WHERE id=?
-            """,
-            [gid],
-        )
-
-    except Exception:
-        log.exception("Could not load giveaway %s", gid)
-
-        await query.answer(
-            "Ошибка базы данных. Попробуй позже.",
-            show_alert=True,
-        )
-        return
+    row = await _one(
+        """
+        SELECT
+            id,
+            channel_id,
+            channel_message_id,
+            button_text,
+            status,
+            winners_count
+        FROM giveaways
+        WHERE id=?
+        """,
+        [gid],
+    )
 
     if not row:
         await query.answer(
@@ -666,18 +703,10 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    (
-        _,
-        channel_id,
-        message_id,
-        button_text,
-        status,
-        winners_count,
-    ) = row
+    _, channel_id, message_id, button, status, winners = row
 
-    # ПОВЫШЕНИЕ ШАНСОВ
+    # Получение персональной ссылки.
     if action == "ref":
-
         if status != "active":
             await query.answer(
                 "Розыгрыш завершён.",
@@ -686,57 +715,37 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         try:
-            bot_info = await context.bot.get_me()
-
-            username = (
-                bot_info.username or BOT_USERNAME
-            ).strip().lstrip("@")
-
-            if not username:
-                log.error("Giveaway bot username is missing")
-
-                await query.answer(
-                    "Не задан username бота. Проверь BOT_USERNAME.",
-                    show_alert=True,
-                )
-                return
-
-            url = (
-                f"https://t.me/{username}"
-                f"?start=gw_{gid}_{uid}"
-            )
-
-            log.info(
-                "Giveaway referral link: %s",
-                url,
-            )
-
-            await query.answer(
-                "Открой бота по ссылке и нажми Start, "
-                "чтобы получить свою персональную ссылку.",
-                url=url,
-            )
+            username = await _get_bot_username(context.bot)
 
         except Exception:
             log.exception(
-                "Could not open referral deep link"
+                "Could not create referral deep link"
             )
 
-            try:
-                await query.answer(
-                    "Не удалось открыть ссылку. Попробуй ещё раз.",
-                    show_alert=True,
-                )
-            except Exception:
-                log.exception(
-                    "Could not answer referral callback"
-                )
+            await query.answer(
+                "Ошибка настройки бота. "
+                "Администратору нужно проверить BOT_TOKEN и BOT_USERNAME.",
+                show_alert=True,
+            )
+            return
+
+        url = (
+            f"https://t.me/{username}"
+            f"?start=gw_{gid}_{uid}"
+        )
+
+        log.info("Giveaway referral link: %s", url)
+
+        await query.answer(
+            "Открой чат с ботом и нажми Start, "
+            "чтобы получить свою ссылку.",
+            url=url,
+        )
 
         return
 
-    # ПРОВЕРКА ПРИГЛАШЕНИЯ
+    # Проверка приглашённого пользователя.
     if action == "verify":
-
         pending = await _one(
             """
             SELECT referrer_id
@@ -748,7 +757,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if not pending:
             await query.answer(
-                "Приглашение не найдено. Открой ссылку ещё раз.",
+                "Приглашение не найдено. Открой персональную ссылку ещё раз.",
                 show_alert=True,
             )
             return
@@ -762,14 +771,8 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         referrer_id = int(pending[0])
 
-        if referrer_id == uid:
-            await query.answer(
-                "Нельзя засчитать приглашение самому себе.",
-                show_alert=True,
-            )
-            return
-
-        referrer_entry = await _one(
+        # Пригласивший должен сам участвовать в розыгрыше.
+        already_joined = await _one(
             """
             SELECT user_id
             FROM giveaway_entries
@@ -778,9 +781,16 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [gid, referrer_id],
         )
 
-        if not referrer_entry:
+        if not already_joined:
             await query.answer(
                 "Пригласивший должен сначала сам участвовать в розыгрыше.",
+                show_alert=True,
+            )
+            return
+
+        if referrer_id == uid:
+            await query.answer(
+                "Нельзя пригласить самого себя.",
                 show_alert=True,
             )
             return
@@ -789,7 +799,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             """
             INSERT OR IGNORE INTO giveaway_referrals
             (giveaway_id, referrer_id, invited_id, created_at)
-            VALUES (?,?,?,?)
+            VALUES (?, ?, ?, ?)
             """,
             [
                 gid,
@@ -810,16 +820,15 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         tickets = await _tickets(gid, referrer_id)
 
         await query.answer(
-            f"Приглашение подтверждено! "
-            f"У пригласившего теперь билетов: {tickets}.",
+            f"Подписка подтверждена! Приглашение засчитано. "
+            f"Билетов у пригласившего: {tickets}.",
             show_alert=True,
         )
 
         return
 
-    # УЧАСТИЕ В РОЗЫГРЫШЕ
+    # Участие в розыгрыше.
     if action == "join":
-
         if status != "active":
             await query.answer(
                 "Розыгрыш уже завершён.",
@@ -840,7 +849,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             """
             INSERT OR IGNORE INTO giveaway_entries
             (giveaway_id, user_id, username, full_name, joined_at)
-            VALUES (?,?,?,?,?)
+            VALUES (?, ?, ?, ?, ?)
             """,
             [
                 gid,
@@ -853,22 +862,21 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         count = await _count(gid)
 
-        if channel_id and message_id:
-            try:
-                await context.bot.edit_message_reply_markup(
-                    chat_id=channel_id,
-                    message_id=message_id,
-                    reply_markup=await _keyboard(
-                        gid,
-                        button_text,
-                        count,
-                    ),
-                )
+        try:
+            await context.bot.edit_message_reply_markup(
+                chat_id=channel_id,
+                message_id=message_id,
+                reply_markup=await _keyboard(
+                    gid,
+                    button,
+                    count,
+                ),
+            )
 
-            except Exception:
-                log.exception(
-                    "Giveaway button update failed"
-                )
+        except Exception:
+            log.exception(
+                "Giveaway button update failed"
+            )
 
         tickets = await _tickets(gid, uid)
 
@@ -879,10 +887,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         return
 
-    await query.answer(
-        "Неизвестное действие.",
-        show_alert=True,
-    )
+    await query.answer()
 
 
 async def start_command(update, context):
@@ -893,7 +898,7 @@ async def completion_job(context: ContextTypes.DEFAULT_TYPE):
     now = int(datetime.now(MOSCOW).timestamp())
 
     try:
-        time_rows = await _rows(
+        rows = await _rows(
             """
             SELECT
                 id,
@@ -909,10 +914,10 @@ async def completion_job(context: ContextTypes.DEFAULT_TYPE):
             [now],
         )
 
-        for row in time_rows:
+        for row in rows:
             await finish(context, row)
 
-        count_rows = await _rows(
+        rows = await _rows(
             """
             SELECT
                 g.id,
@@ -931,7 +936,7 @@ async def completion_job(context: ContextTypes.DEFAULT_TYPE):
             """
         )
 
-        for row in count_rows:
+        for row in rows:
             await finish(context, row)
 
     except Exception:
@@ -940,8 +945,8 @@ async def completion_job(context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-async def finish(context: ContextTypes.DEFAULT_TYPE, row):
-    gid, channel_id, message_id, winners_count, button_text = row
+async def finish(context, row):
+    gid, channel_id, message_id, winners_count, button = row
 
     entries = await _rows(
         """
@@ -952,48 +957,42 @@ async def finish(context: ContextTypes.DEFAULT_TYPE, row):
         [gid],
     )
 
+    # Каждый подтверждённый реферал добавляет один билет.
     weighted = []
 
     for entry in entries:
-        user_id = int(entry[0])
-        ticket_count = await _tickets(gid, user_id)
+        uid = int(entry[0])
+        tickets = await _tickets(gid, uid)
 
         weighted.extend(
-            [(user_id, entry[1])] * min(ticket_count, 100)
+            [(uid, entry[1])] * min(tickets, 100)
         )
 
-    winners = []
+    # Выбираем уникальных победителей с учётом количества билетов.
+    unique = []
+    chosen = set()
 
-    while weighted and len(winners) < int(winners_count):
-        picked = random.choice(weighted)
+    while weighted and len(unique) < int(winners_count):
+        pick = random.choice(weighted)
 
-        # Удаляем билеты выбранного пользователя,
-        # чтобы один человек не выиграл дважды.
         weighted = [
             item for item in weighted
-            if item[0] != picked[0]
+            if item[0] != pick[0]
         ]
 
-        winners.append(picked)
+        if pick[0] not in chosen:
+            chosen.add(pick[0])
+            unique.append(pick)
 
     names = []
 
-    for user_id, full_name in winners:
-        safe_name = (
-            full_name or f"ID {user_id}"
-        ).replace("<", "").replace(">", "")
-
-        names.append(
-            f"• {safe_name} (ID {user_id})"
-        )
+    for uid, name in unique:
+        label = (name or f"ID {uid}").replace("<", "").replace(">", "")
+        names.append(f"• {label} (ID {uid})")
 
     result_text = (
         "🏆 <b>Розыгрыш завершён!</b>\n\n"
-        + (
-            "\n".join(names)
-            if names
-            else "Нет участников."
-        )
+        + ("\n".join(names) if names else "Нет участников.")
     )
 
     try:
