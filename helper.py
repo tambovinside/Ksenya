@@ -1,4 +1,4 @@
-"""Личный кабинет предложки TAMBOV INSIDE.
+"""Личный кабинет предложки TAMBOV LINK.
 
 Обычные пользователи в личке работают только с предложениями/жалобами.
 Групповые функции Superbot этот модуль не затрагивает.
@@ -22,7 +22,7 @@ import db
 logger = logging.getLogger(__name__)
 
 MENU_TEXT = (
-    "Добрый день! Вы написали в предложку TAMBOV INSIDE.\n\n"
+    "Добрый день! Вы написали в предложку TAMBOV LINK.\n\n"
     "Выберите, с чем хотите обратиться:"
 )
 MENU = ReplyKeyboardMarkup(
@@ -201,7 +201,7 @@ async def _create_submission(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
     try:
         await msg.reply_text(
-            "✅ Спасибо! Ваше обращение отправлено администрации TAMBOV INSIDE.\n"
+            "✅ Спасибо! Ваше обращение отправлено администрации TAMBOV LINK.\n"
             "Ожидайте ответа в течение 2 часов.",
             reply_markup=MENU,
         )
@@ -359,7 +359,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE,
             await context.bot.send_message(
                 chat_id=int(user_id),
                 text=f"✅ Ваша заявка ({TYPE_NAMES[kind].lower()}) принята "
-                     f"администрацией TAMBOV INSIDE. Спасибо за участие!",
+                     f"администрацией TAMBOV LINK. Спасибо за участие!",
             )
             await query.edit_message_reply_markup(reply_markup=None)
             await query.message.reply_text("Заявка принята. Пользователь получил уведомление.")
