@@ -180,19 +180,57 @@ def conversation_handler():
         fallbacks=[CommandHandler('cancel',cancel)], allow_reentry=True, name='giveaway_creation', persistent=False)
 
 async def start_payload(update, context):
-    args=context.args or []
-    if not args or not args[0].startswith('gw_'): return False
+    args = context.args or []
+    if not args or not args[0].startswith('gw_'):
+        return False
+
     try:
-        _,gid_s,ref_s=args[0].split('_',2); gid=int(gid_s); ref=int(ref_s)
-    except Exception: return False
-    if update.effective_user and update.effective_user.id!=ref:
-        row=await _one("SELECT id FROM giveaways WHERE id=? AND status='active'",[gid])
-        if row:
-            await db._exec('INSERT OR IGNORE INTO giveaway_pending_refs (giveaway_id,invited_id,referrer_id,created_at) VALUES (?,?,?,?)',[gid,update.effective_user.id,ref,int(datetime.now(MOSCOW).timestamp())])
-            await update.effective_message.reply_text('Ты перешёл по приглашению. Вступи в группу и канал розыгрыша, затем нажми «Проверить приглашение».',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Проверить приглашение',callback_data=f'gw:verify:{gid}')]]))
-            return True
-    await update.effective_message.reply_text('Ссылка приглашения некорректна или ведёт на твой собственный аккаунт.')
+        _, gid_s, ref_s = args[0].split('_', 2)
+        gid, ref = int(gid_s), int(ref_s)
+    except (TypeError, ValueError):
+        await update.effective_message.reply_text('Ссылка приглашения некорректна.')
+        return True
+
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message:
+        return True
+
+    row = await _one(
+        "SELECT id FROM giveaways WHERE id=? AND status='active'",
+        [gid],
+    )
+    if not row:
+        await message.reply_text('Этот розыгрыш уже завершён или не существует.')
+        return True
+
+    # Владелец ссылки нажал Start: теперь бот может ответить в личном чате.
+    if user.id == ref:
+        me = await context.bot.get_me()
+        link = f'https://t.me/{me.username}?start=gw_{gid}_{user.id}'
+        await message.reply_text(
+            'Вот твоя персональная ссылка для приглашений:\n'
+            'Отправь её друзьям. Дополнительный билет начислится, когда '
+            'приглашённый вступит в группу и канал и нажмёт «Проверить приглашение».\n\n'
+            f'{link}'
+        )
+        return True
+
+    # Сохраняем приглашение до проверки членства в обоих чатах.
+    await db._exec(
+        'INSERT OR IGNORE INTO giveaway_pending_refs '
+        '(giveaway_id,invited_id,referrer_id,created_at) VALUES (?,?,?,?)',
+        [gid, user.id, ref, int(datetime.now(MOSCOW).timestamp())],
+    )
+    await message.reply_text(
+        'Ты перешёл по приглашению. Вступи в группу и канал розыгрыша, '
+        'затем нажми «Проверить приглашение».',
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton('Проверить приглашение', callback_data=f'gw:verify:{gid}')
+        ]]),
+    )
     return True
+
 
 async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q=update.callback_query
@@ -201,14 +239,16 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not row: await q.answer('Розыгрыш не найден.', show_alert=True); return
     _,channel_id,msg_id,button,status,winners=row
     if action=='ref':
-        if status!='active': await q.answer('Розыгрыш завершён',show_alert=True); return
-        me=await context.bot.get_me()
-        link=f'https://t.me/{me.username}?start=gw_{gid}_{uid}'
-        try:
-            await context.bot.send_message(uid, 'Твоя персональная ссылка. Дополнительный шанс начислится, когда приглашённый вступит и в группу, и в канал, а затем проверит подписку:\n'+link)
-            await q.answer('Ссылка отправлена в личные сообщения бота.')
-        except Exception:
-            await q.answer('Сначала открой личные сообщения бота и нажми /start, затем нажми эту кнопку ещё раз.',show_alert=True)
+        if status != 'active':
+            await q.answer('Розыгрыш завершён.', show_alert=True)
+            return
+        # Не начинаем личный диалог сами. Открываем чат с ботом по deep link.
+        me = await context.bot.get_me()
+        url = f'https://t.me/{me.username}?start=gw_{gid}_{uid}'
+        await q.answer(
+            'Нажми Start в открывшемся чате — бот покажет твою ссылку.',
+            url=url,
+        )
         return
     if action=='verify':
         pending=await _one('SELECT referrer_id FROM giveaway_pending_refs WHERE giveaway_id=? AND invited_id=?',[gid,uid])
@@ -235,11 +275,12 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.edit_message_reply_markup(channel_id,msg_id,reply_markup=await _keyboard(gid,button,count))
         except Exception: log.exception('giveaway button update failed')
-        try:
-            await context.bot.send_message(uid, f'✅ Ты участвуешь! Твои шансы: {await _tickets(gid,uid)}')
-            await q.answer('Участие подтверждено!')
-        except Exception:
-            await q.answer('Участие засчитано. Открой личные сообщения бота через /start, чтобы получать уведомления.',show_alert=True)
+        # Участник мог ещё не запускать бота: подтверждаем участие через callback.
+        tickets = await _tickets(gid, uid)
+        await q.answer(
+            f'Участие подтверждено! Твои билеты: {tickets}.',
+            show_alert=True,
+        )
 
 async def start_command(update, context):
     return await start_payload(update,context)
@@ -270,8 +311,18 @@ async def finish(context, row):
         label=(name or f'ID {uid}').replace('<','').replace('>','')
         names.append(f'• {label} (ID {uid})')
     text='🏆 <b>Розыгрыш завершён!</b>\n\n'+('\n'.join(names) if names else 'Нет участников.')
-    await db._exec("UPDATE giveaways SET status='finished' WHERE id=? AND status='active'",[gid])
     try:
-        await context.bot.send_message(channel_id,text,parse_mode='HTML',reply_to_message_id=msg_id)
-        await context.bot.edit_message_reply_markup(channel_id,msg_id,reply_markup=None)
-    except Exception: log.exception('giveaway result publish failed')
+        await context.bot.send_message(
+            channel_id,
+            text,
+            parse_mode='HTML',
+            reply_to_message_id=msg_id,
+        )
+        await context.bot.edit_message_reply_markup(channel_id, msg_id, reply_markup=None)
+        await db._exec(
+            "UPDATE giveaways SET status='finished' WHERE id=? AND status='active'",
+            [gid],
+        )
+    except Exception:
+        # При ошибке публикации статус остаётся active, задача повторит попытку.
+        log.exception('giveaway result publish failed')
