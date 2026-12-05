@@ -34,7 +34,7 @@ def _keyboard():
         [InlineKeyboardButton("Брак", callback_data="home:marriage"),
          InlineKeyboardButton("Справка", callback_data="home:help")],
         [InlineKeyboardButton("Правила", callback_data="home:rules"),
-         InlineKeyboardButton("ИИ Ксения", callback_data="home:ai")],
+         InlineKeyboardButton("ИИ Астра", callback_data="home:ai")],
     ])
 
 
@@ -54,9 +54,21 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if user:
         await db.upsert_user(user.id, user.username, user.first_name or "")
     name = escape((user.first_name if user else None) or "друг")
-    await msg.reply_text(
-        dashboard_text(name), parse_mode=ParseMode.HTML, reply_markup=_keyboard()
-    )
+    try:
+        await msg.reply_text(
+            dashboard_text(name), parse_mode=ParseMode.HTML, reply_markup=_keyboard()
+        )
+    except TelegramError as exc:
+        # Не даём ошибке Telegram обрушить обработчик /start или /menu.
+        chat = update.effective_chat
+        logger.warning(
+            "Не удалось отправить главное меню: user_id=%s chat_id=%s chat_type=%s error=%s",
+            user.id if user else None,
+            chat.id if chat else None,
+            chat.type if chat else None,
+            exc,
+        )
+        return
 
 
 async def _run_action(query, update, context, action: str) -> bool:
