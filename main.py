@@ -50,6 +50,7 @@ import secretsms
 import abrakadabra
 import my_article
 import crypto
+import giveaway
 
 
 logging.basicConfig(
@@ -120,7 +121,9 @@ async def cmd_start(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-    """Показывает обновлённую главную панель."""
+    """Обрабатывает deep-link приглашения и показывает главное меню."""
+    if await giveaway.start_payload(update, context):
+        return
     await home_menu.cmd_menu(update, context)
 
 
@@ -524,6 +527,7 @@ async def _post_webhook_startup_job(
 async def post_init(app: Application) -> None:
     # Критичные таблицы готовим до обработки первых обновлений.
     await db.init_db()
+    await giveaway.init_db()
     await moderai.init_db()
     await accounts.init_db()
     await words.init_db()
@@ -563,6 +567,12 @@ async def post_init(app: Application) -> None:
             _cleanup_polls_job,
             interval=60,
             first=60,
+        )
+        app.job_queue.run_repeating(
+            giveaway.completion_job,
+            interval=20,
+            first=20,
+            name="giveaway_completion",
         )
         app.job_queue.run_repeating(
             secretsms.cleanup_job,
@@ -676,6 +686,16 @@ def build_app() -> Application:
         try:
             if await secretsms.handle_private_update(update, context, CHAT_ID):
                 raise ApplicationHandlerStop
+            # Реферальный /start и проверка приглашения должны пройти раньше
+            # общего приватного маршрутизатора предложки.
+            msg = update.effective_message
+            if msg and msg.text and msg.text.startswith("/start gw_"):
+                if await giveaway.start_payload(update, context):
+                    raise ApplicationHandlerStop
+            query = update.callback_query
+            if query and (query.data or "").startswith("gw:verify:"):
+                await giveaway.callback(update, context)
+                raise ApplicationHandlerStop
             await helper.handle_private_update(update, context, ADMIN_ID)
         except ApplicationHandlerStop:
             # Штатный «стоп» — пробрасываем, чтобы обновление не ушло в другие группы.
@@ -710,6 +730,11 @@ def build_app() -> Application:
 
     app.add_handler(CommandHandler("banbot", blacklist.cmd_banbot))
     app.add_handler(CommandHandler("unbanbot", blacklist.cmd_unbanbot))
+
+    # Мастер создания розыгрыша — отдельная группа, чтобы его сообщения
+    # администратора не перехватывались общими текстовыми обработчиками.
+    app.add_handler(giveaway.conversation_handler(), group=-1)
+    app.add_handler(CallbackQueryHandler(giveaway.callback, pattern=r"^gw:"))
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("menu", home_menu.cmd_menu))
