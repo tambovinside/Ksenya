@@ -87,13 +87,20 @@ async def init_db():
     """)
 
 
-async def _rows(sql, params=None):
+async def _execute(sql, params=None):
+    """Выполняет SQL и не позволяет продолжать работу при ошибке БД."""
     result = await db._exec(sql, params or [])
-
     if getattr(result, "error", False):
-        raise RuntimeError("Database query failed")
+        raise RuntimeError(f"Database query failed: {sql[:120]}")
+    return result
 
-    return result.rows
+
+async def _rows(sql, params=None):
+    result = await _execute(sql, params)
+    rows = getattr(result, "rows", None)
+    if rows is None:
+        raise RuntimeError("Database adapter did not return rows")
+    return rows
 
 
 async def _one(sql, params=None):
@@ -382,7 +389,7 @@ async def get_target(update, context):
         end_value = end_ts
 
     try:
-        result = await db._exec(
+        result = await _execute(
             """
             INSERT INTO giveaways (
                 channel_id,
@@ -464,7 +471,7 @@ async def get_target(update, context):
                 reply_markup=markup,
             )
 
-        await db._exec(
+        await _execute(
             "UPDATE giveaways SET channel_message_id=? WHERE id=?",
             [sent.message_id, gid],
         )
@@ -553,8 +560,8 @@ def conversation_handler():
 
 
 async def start_payload(update, context):
+    """Обрабатывает deep-link /start gw_<giveaway_id>_<referrer_id>."""
     args = context.args or []
-
     if not args or not args[0].startswith("gw_"):
         return False
 
@@ -562,332 +569,282 @@ async def start_payload(update, context):
         _, gid_string, ref_string = args[0].split("_", 2)
         gid = int(gid_string)
         referrer_id = int(ref_string)
-
+        if gid <= 0 or referrer_id <= 0:
+            raise ValueError("IDs must be positive")
     except (TypeError, ValueError):
-        await update.effective_message.reply_text(
-            "Ссылка приглашения некорректна."
-        )
+        await update.effective_message.reply_text("Ссылка приглашения некорректна.")
         return True
 
     user = update.effective_user
     message = update.effective_message
-
     if not user or not message:
         return True
 
-    row = await _one(
-        """
-        SELECT id
-        FROM giveaways
-        WHERE id=? AND status='active'
-        """,
+    giveaway = await _one(
+        "SELECT id, status FROM giveaways WHERE id=?",
         [gid],
     )
-
-    if not row:
-        await message.reply_text(
-            "Этот розыгрыш уже завершён или не существует."
-        )
+    if not giveaway or giveaway[1] != "active":
+        await message.reply_text("Этот розыгрыш уже завершён или не существует.")
         return True
 
-    # Если пользователь открыл собственную ссылку,
-    # показываем ему эту ссылку повторно.
     if user.id == referrer_id:
         try:
             username = await _get_bot_username(context.bot)
         except Exception:
             log.exception("Bot username configuration error")
-
             await message.reply_text(
-                "Не удалось определить правильного бота. "
-                "Администратору нужно проверить BOT_TOKEN и BOT_USERNAME."
+                "Не удалось создать ссылку. Администратору нужно проверить "
+                "BOT_TOKEN и BOT_USERNAME в Render."
             )
             return True
 
-        link = (
-            f"https://t.me/{username}"
-            f"?start=gw_{gid}_{user.id}"
-        )
-
+        link = f"https://t.me/{username}?start=gw_{gid}_{user.id}"
         await message.reply_text(
-            "Вот твоя персональная ссылка для приглашений:\n"
-            "Отправь её друзьям. Дополнительный билет начислится, "
-            "когда приглашённый вступит в группу и канал "
-            "и нажмёт «Проверить приглашение».\n\n"
+            "Это твоя персональная ссылка для приглашений. Отправь её друзьям.\n\n"
+            "Дополнительный билет начислится, когда приглашённый подпишется на "
+            "группу и канал, сам нажмёт «Участвовать» и подтвердит приглашение.\n\n"
             f"{link}"
         )
-
         return True
 
-    # Не разрешаем приглашать самого себя.
-    if user.id == referrer_id:
-        await message.reply_text(
-            "Нельзя пригласить самого себя."
-        )
-        return True
-
-    # Сохраняем приглашение до проверки подписки.
-    await db._exec(
-        """
-        INSERT OR IGNORE INTO giveaway_pending_refs
-        (giveaway_id, invited_id, referrer_id, created_at)
-        VALUES (?, ?, ?, ?)
-        """,
-        [
-            gid,
-            user.id,
-            referrer_id,
-            int(datetime.now(MOSCOW).timestamp()),
-        ],
+    # Не даём приглашённому заменить уже сохранённого пригласившего.
+    existing_referral = await _one(
+        "SELECT referrer_id FROM giveaway_referrals WHERE giveaway_id=? AND invited_id=?",
+        [gid, user.id],
     )
+    if existing_referral:
+        await message.reply_text("Твоё приглашение уже было учтено. Повторно начислить билет нельзя.")
+        return True
+
+    # INSERT OR IGNORE + уникальный ключ (giveaway_id, invited_id):
+    # у приглашённого может быть только один пригласивший на этот розыгрыш.
+    await _execute(
+        """INSERT OR IGNORE INTO giveaway_pending_refs
+           (giveaway_id, invited_id, referrer_id, created_at)
+           VALUES (?, ?, ?, ?)""",
+        [gid, user.id, referrer_id, int(datetime.now(MOSCOW).timestamp())],
+    )
+
+    pending = await _one(
+        "SELECT referrer_id FROM giveaway_pending_refs WHERE giveaway_id=? AND invited_id=?",
+        [gid, user.id],
+    )
+    if not pending:
+        raise RuntimeError("Pending referral was not saved")
+
+    saved_referrer_id = int(pending[0])
+    if saved_referrer_id != referrer_id:
+        log.info(
+            "Referral attribution already exists: giveaway=%s invited=%s referrer=%s",
+            gid, user.id, saved_referrer_id,
+        )
 
     await message.reply_text(
-        "Ты перешёл по приглашению. Вступи в группу и канал розыгрыша, "
-        "затем нажми «Проверить приглашение».",
-        reply_markup=InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    "Проверить приглашение",
-                    callback_data=f"gw:verify:{gid}",
-                )
-            ]
-        ]),
+        "Ты перешёл по приглашению.\n\n"
+        "1. Подпишись на группу и канал розыгрыша.\n"
+        "2. Открой пост розыгрыша и нажми «Участвовать».\n"
+        "3. Вернись сюда и нажми «Проверить приглашение».\n\n"
+        "Билет будет начислен пригласившему только после выполнения всех условий.",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("Проверить приглашение", callback_data=f"gw:verify:{gid}")
+        ]]),
     )
-
     return True
 
 
 async def callback(update, context):
     query = update.callback_query
-
     if not query or not query.data:
         return
 
     try:
         parts = query.data.split(":")
-
         if len(parts) != 3 or parts[0] != "gw":
             await query.answer()
             return
-
         action = parts[1]
         gid = int(parts[2])
         uid = query.from_user.id
-
     except (ValueError, IndexError):
-        await query.answer(
-            "Некорректная команда.",
-            show_alert=True,
-        )
+        await query.answer("Некорректная команда.", show_alert=True)
         return
 
-    row = await _one(
-        """
-        SELECT
-            id,
-            channel_id,
-            channel_message_id,
-            button_text,
-            status,
-            winners_count
-        FROM giveaways
-        WHERE id=?
-        """,
-        [gid],
-    )
-
-    if not row:
-        await query.answer(
-            "Розыгрыш не найден.",
-            show_alert=True,
+    try:
+        row = await _one(
+            """SELECT id, channel_id, channel_message_id, button_text, status,
+                      winners_count
+               FROM giveaways WHERE id=?""",
+            [gid],
         )
-        return
-
-    _, channel_id, message_id, button, status, winners = row
-
-    # Получение персональной ссылки.
-    if action == "ref":
-        if status != "active":
-            await query.answer(
-                "Розыгрыш завершён.",
-                show_alert=True,
-            )
+        if not row:
+            await query.answer("Розыгрыш не найден.", show_alert=True)
             return
 
-        try:
+        _, channel_id, message_id, button, status, _winners = row
+
+        if status != "active":
+            await query.answer("Розыгрыш уже завершён.", show_alert=True)
+            return
+
+        # Персональная ссылка участника.
+        if action == "ref":
+            joined = await _one(
+                "SELECT 1 FROM giveaway_entries WHERE giveaway_id=? AND user_id=?",
+                [gid, uid],
+            )
+            if not joined:
+                await query.answer(
+                    "Сначала нажми «Участвовать» в посте розыгрыша.",
+                    show_alert=True,
+                )
+                return
+
             username = await _get_bot_username(context.bot)
-
-        except Exception:
-            log.exception(
-                "Could not create referral deep link"
-            )
-
+            url = f"https://t.me/{username}?start=gw_{gid}_{uid}"
+            log.info("Referral link created: giveaway=%s referrer=%s", gid, uid)
             await query.answer(
-                "Ошибка настройки бота. "
-                "Администратору нужно проверить BOT_TOKEN и BOT_USERNAME.",
-                show_alert=True,
+                "Открой чат с ботом и нажми Start, чтобы получить персональную ссылку.",
+                url=url,
             )
             return
 
-        url = (
-            f"https://t.me/{username}"
-            f"?start=gw_{gid}_{uid}"
-        )
-
-        log.info("Giveaway referral link: %s", url)
-
-        await query.answer(
-            "Открой чат с ботом и нажми Start, "
-            "чтобы получить свою ссылку.",
-            url=url,
-        )
-
-        return
-
-    # Проверка приглашённого пользователя.
-    if action == "verify":
-        pending = await _one(
-            """
-            SELECT referrer_id
-            FROM giveaway_pending_refs
-            WHERE giveaway_id=? AND invited_id=?
-            """,
-            [gid, uid],
-        )
-
-        if not pending:
-            await query.answer(
-                "Приглашение не найдено. Открой персональную ссылку ещё раз.",
-                show_alert=True,
+        # Приглашённый подтверждает выполнение всех условий.
+        if action == "verify":
+            pending = await _one(
+                """SELECT referrer_id FROM giveaway_pending_refs
+                   WHERE giveaway_id=? AND invited_id=?""",
+                [gid, uid],
             )
+            if not pending:
+                already = await _one(
+                    "SELECT 1 FROM giveaway_referrals WHERE giveaway_id=? AND invited_id=?",
+                    [gid, uid],
+                )
+                if already:
+                    await query.answer("Это приглашение уже засчитано. Повторное начисление невозможно.", show_alert=True)
+                else:
+                    await query.answer("Приглашение не найдено. Открой персональную ссылку ещё раз.", show_alert=True)
+                return
+
+            referrer_id = int(pending[0])
+            if referrer_id == uid:
+                await query.answer("Нельзя пригласить самого себя.", show_alert=True)
+                return
+
+            if not await _subscribed(context.bot, uid):
+                await query.answer("Сначала подпишись и на группу, и на канал.", show_alert=True)
+                return
+
+            # Теперь приглашённый обязан сам стать участником розыгрыша.
+            invited_entry = await _one(
+                "SELECT 1 FROM giveaway_entries WHERE giveaway_id=? AND user_id=?",
+                [gid, uid],
+            )
+            if not invited_entry:
+                await query.answer(
+                    "Сначала нажми «Участвовать» в посте розыгрыша, затем проверь приглашение.",
+                    show_alert=True,
+                )
+                return
+
+            referrer_entry = await _one(
+                "SELECT 1 FROM giveaway_entries WHERE giveaway_id=? AND user_id=?",
+                [gid, referrer_id],
+            )
+            if not referrer_entry:
+                await query.answer("Пригласивший должен сначала сам участвовать в розыгрыше.", show_alert=True)
+                return
+
+            # Повторно проверяем, что розыгрыш ещё активен непосредственно перед записью.
+            active = await _one("SELECT 1 FROM giveaways WHERE id=? AND status='active'", [gid])
+            if not active:
+                await query.answer("Розыгрыш уже завершён.", show_alert=True)
+                return
+
+            await _execute(
+                """INSERT OR IGNORE INTO giveaway_referrals
+                   (giveaway_id, referrer_id, invited_id, created_at)
+                   VALUES (?, ?, ?, ?)""",
+                [gid, referrer_id, uid, int(datetime.now(MOSCOW).timestamp())],
+            )
+
+            # Проверяем фактическое наличие строки, а не считаем INSERT успешным автоматически.
+            saved = await _one(
+                """SELECT referrer_id FROM giveaway_referrals
+                   WHERE giveaway_id=? AND invited_id=?""",
+                [gid, uid],
+            )
+            if not saved:
+                raise RuntimeError("Referral row was not persisted")
+
+            await _execute(
+                "DELETE FROM giveaway_pending_refs WHERE giveaway_id=? AND invited_id=?",
+                [gid, uid],
+            )
+
+            actual_referrer = int(saved[0])
+            tickets = await _tickets(gid, actual_referrer)
+            log.info(
+                "Referral credited: giveaway=%s referrer=%s invited=%s tickets=%s",
+                gid, actual_referrer, uid, tickets,
+            )
+            await query.answer("Приглашение подтверждено! Дополнительный билет начислен пригласившему.", show_alert=True)
+
+            # Уведомление необязательное: пользователь мог ещё не запускать личный чат с ботом.
+            try:
+                await context.bot.send_message(
+                    chat_id=actual_referrer,
+                    text=f"🎟 Твоё приглашение засчитано! Теперь у тебя {tickets} билет(а/ов) в розыгрыше №{gid}.",
+                )
+            except Exception as exc:
+                log.info("Could not notify referrer %s: %s", actual_referrer, exc)
             return
 
-        if not await _subscribed(context.bot, uid):
-            await query.answer(
-                "Сначала вступи и в группу, и в канал.",
-                show_alert=True,
+        # Участие в розыгрыше.
+        if action == "join":
+            if not await _subscribed(context.bot, uid):
+                await query.answer("Для участия подпишись на группу и канал.", show_alert=True)
+                return
+
+            user = query.from_user
+            await _execute(
+                """INSERT OR IGNORE INTO giveaway_entries
+                   (giveaway_id, user_id, username, full_name, joined_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                [gid, uid, user.username, user.full_name, int(datetime.now(MOSCOW).timestamp())],
             )
+
+            saved_entry = await _one(
+                "SELECT 1 FROM giveaway_entries WHERE giveaway_id=? AND user_id=?",
+                [gid, uid],
+            )
+            if not saved_entry:
+                raise RuntimeError("Giveaway entry was not persisted")
+
+            count = await _count(gid)
+            try:
+                await context.bot.edit_message_reply_markup(
+                    chat_id=channel_id,
+                    message_id=message_id,
+                    reply_markup=await _keyboard(gid, button, count),
+                )
+            except Exception:
+                log.exception("Giveaway button update failed")
+
+            tickets = await _tickets(gid, uid)
+            log.info("Giveaway entry confirmed: giveaway=%s user=%s tickets=%s", gid, uid, tickets)
+            await query.answer(f"Участие подтверждено! Твои билеты: {tickets}.", show_alert=True)
             return
 
-        referrer_id = int(pending[0])
+        await query.answer()
 
-        # Пригласивший должен сам участвовать в розыгрыше.
-        already_joined = await _one(
-            """
-            SELECT user_id
-            FROM giveaway_entries
-            WHERE giveaway_id=? AND user_id=?
-            """,
-            [gid, referrer_id],
-        )
-
-        if not already_joined:
-            await query.answer(
-                "Пригласивший должен сначала сам участвовать в розыгрыше.",
-                show_alert=True,
-            )
-            return
-
-        if referrer_id == uid:
-            await query.answer(
-                "Нельзя пригласить самого себя.",
-                show_alert=True,
-            )
-            return
-
-        await db._exec(
-            """
-            INSERT OR IGNORE INTO giveaway_referrals
-            (giveaway_id, referrer_id, invited_id, created_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            [
-                gid,
-                referrer_id,
-                uid,
-                int(datetime.now(MOSCOW).timestamp()),
-            ],
-        )
-
-        await db._exec(
-            """
-            DELETE FROM giveaway_pending_refs
-            WHERE giveaway_id=? AND invited_id=?
-            """,
-            [gid, uid],
-        )
-
-        tickets = await _tickets(gid, referrer_id)
-
-        await query.answer(
-            f"Подписка подтверждена! Приглашение засчитано. "
-            f"Билетов у пригласившего: {tickets}.",
-            show_alert=True,
-        )
-
-        return
-
-    # Участие в розыгрыше.
-    if action == "join":
-        if status != "active":
-            await query.answer(
-                "Розыгрыш уже завершён.",
-                show_alert=True,
-            )
-            return
-
-        if not await _subscribed(context.bot, uid):
-            await query.answer(
-                "Для участия подпишись на группу и канал.",
-                show_alert=True,
-            )
-            return
-
-        user = query.from_user
-
-        await db._exec(
-            """
-            INSERT OR IGNORE INTO giveaway_entries
-            (giveaway_id, user_id, username, full_name, joined_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            [
-                gid,
-                uid,
-                user.username,
-                user.full_name,
-                int(datetime.now(MOSCOW).timestamp()),
-            ],
-        )
-
-        count = await _count(gid)
-
+    except Exception:
+        log.exception("Giveaway callback failed: action=%s giveaway=%s user=%s", action, gid, uid)
         try:
-            await context.bot.edit_message_reply_markup(
-                chat_id=channel_id,
-                message_id=message_id,
-                reply_markup=await _keyboard(
-                    gid,
-                    button,
-                    count,
-                ),
-            )
-
+            await query.answer("Произошла ошибка. Попробуй позже; администратор увидит её в логах.", show_alert=True)
         except Exception:
-            log.exception(
-                "Giveaway button update failed"
-            )
-
-        tickets = await _tickets(gid, uid)
-
-        await query.answer(
-            f"Участие подтверждено! Твои билеты: {tickets}.",
-            show_alert=True,
-        )
-
-        return
-
-    await query.answer()
+            pass
 
 
 async def start_command(update, context):
@@ -949,51 +906,31 @@ async def finish(context, row):
     gid, channel_id, message_id, winners_count, button = row
 
     entries = await _rows(
-        """
-        SELECT user_id, full_name
-        FROM giveaway_entries
-        WHERE giveaway_id=?
-        """,
+        "SELECT user_id, full_name FROM giveaway_entries WHERE giveaway_id=?",
         [gid],
     )
 
-    # Каждый подтверждённый реферал добавляет один билет.
+    # Один участник представлен количеством билетов, равным 1 + подтверждённые рефералы.
     weighted = []
-
     for entry in entries:
         uid = int(entry[0])
         tickets = await _tickets(gid, uid)
+        weighted.extend([(uid, entry[1])] * min(tickets, 100))
 
-        weighted.extend(
-            [(uid, entry[1])] * min(tickets, 100)
-        )
-
-    # Выбираем уникальных победителей с учётом количества билетов.
-    unique = []
-    chosen = set()
-
-    while weighted and len(unique) < int(winners_count):
-        pick = random.choice(weighted)
-
-        weighted = [
-            item for item in weighted
-            if item[0] != pick[0]
-        ]
-
-        if pick[0] not in chosen:
-            chosen.add(pick[0])
-            unique.append(pick)
+    # Победители уникальны: после выбора участника все его билеты удаляются.
+    winners = []
+    while weighted and len(winners) < int(winners_count):
+        selected = random.choice(weighted)
+        winners.append(selected)
+        selected_uid = selected[0]
+        weighted = [item for item in weighted if item[0] != selected_uid]
 
     names = []
+    for uid, name in winners:
+        safe_name = (name or f"ID {uid}").replace("<", "").replace(">", "")
+        names.append(f"• {safe_name} (ID {uid})")
 
-    for uid, name in unique:
-        label = (name or f"ID {uid}").replace("<", "").replace(">", "")
-        names.append(f"• {label} (ID {uid})")
-
-    result_text = (
-        "🏆 <b>Розыгрыш завершён!</b>\n\n"
-        + ("\n".join(names) if names else "Нет участников.")
-    )
+    result_text = "🏆 <b>Розыгрыш завершён!</b>\n\n" + ("\n".join(names) if names else "Нет участников.")
 
     try:
         await context.bot.send_message(
@@ -1002,23 +939,20 @@ async def finish(context, row):
             parse_mode="HTML",
             reply_to_message_id=message_id,
         )
-
-        await context.bot.edit_message_reply_markup(
-            chat_id=channel_id,
-            message_id=message_id,
-            reply_markup=None,
-        )
-
-        await db._exec(
-            """
-            UPDATE giveaways
-            SET status='finished'
-            WHERE id=? AND status='active'
-            """,
+        await _execute(
+            "UPDATE giveaways SET status='finished' WHERE id=? AND status='active'",
             [gid],
         )
+        try:
+            await context.bot.edit_message_reply_markup(
+                chat_id=channel_id,
+                message_id=message_id,
+                reply_markup=None,
+            )
+        except Exception:
+            log.exception("Could not remove finished giveaway keyboard: giveaway=%s", gid)
 
+        log.info("Giveaway finished: id=%s participants=%s winners=%s", gid, len(entries), len(winners))
     except Exception:
-        log.exception(
-            "Giveaway result publish failed"
-        )
+        log.exception("Giveaway result publish failed: id=%s", gid)
+
